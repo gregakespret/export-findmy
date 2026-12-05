@@ -252,6 +252,12 @@ its `detail` says so instead of suggesting another device. A client that
 ignores `retryable` and treats the 409 as fatal still behaves correctly, just
 less kindly.
 
+The same two codes can also come after a successful join, while the export
+reads the Find My keys, when a keychain zone the export needs has no key.
+`trust_circle_signature` then means the zone's key share failed its signature
+check; `device_no_shares` means no share for it arrived. These end the
+session, so `detail` says that trying another device means signing in again.
+
 ## Output format
 
 Each accessory produces a `.plist` file containing:
