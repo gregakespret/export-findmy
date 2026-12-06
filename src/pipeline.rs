@@ -27,7 +27,7 @@ use icloud_auth::{TfaAnswer, TfaPrompt, TrustedPhoneNumber};
 use rustpush::keychain::{KeychainClient, KeychainClientState};
 use rustpush::{
     login_apple_delegates, APSState, AppleAccount, DebugMutex, DebugRwLock, LoginDelegate,
-    OSConfig, PushError, TokenProvider,
+    OSConfig, PushError, TokenProvider, ZoneKeyMissingReason,
 };
 
 use crate::anisette::{AnisetteServer, Provider};
@@ -120,10 +120,17 @@ pub enum PipelineError {
     /// is reached only after the passcode has already unlocked the escrow
     /// bottle, so "check your passcode" sends the user round a loop that cannot
     /// terminate. Trying a different trusted device is the way out.
+    ///
+    /// Step 6 reports it too, when the zone Find My needs has no key because
+    /// that zone's share failed its signature check. There the session is over,
+    /// and another device does not help (see [`ZONE_KEY_UNVERIFIED`]).
     TrustCircleSignature(String),
     /// The chosen device's peer holds no keychain key shares for us, so there
     /// is nothing to join with. Reached after the passcode has worked, like
     /// `TrustCircleSignature`; picking another trusted device gets past it.
+    ///
+    /// Step 6 reports it too, when no share for the zone Find My needs arrived.
+    /// There the session is over, so another device means a new connection.
     DeviceNoShares(String),
     BadDeviceIndex(String),
     NoBottles,
@@ -290,9 +297,13 @@ fn another_device_may_help(err: &PipelineError) -> bool {
     matches!(err, PipelineError::TrustCircleSignature(_) | PipelineError::DeviceNoShares(_))
 }
 
-/// What a device-side join failure tells the user to do next, from what is
-/// left to try. "Try a different trusted device" on an account with only one
-/// sends the user looking for a device they do not have (user 139).
+/// What a device-side failure tells the user to do next, from what is left to
+/// try. "Try a different trusted device" on an account with only one sends the
+/// user looking for a device they do not have (user 139).
+///
+/// `attempts_left` is false once the session is over: the last join attempt,
+/// or any step-6 failure. Then the only way to another device is a new
+/// connection, password and 2FA included, and the text says so.
 fn next_step(devices: usize, untried: usize, attempts_left: bool) -> &'static str {
     match (devices, untried, attempts_left) {
         (..=1, _, _) => "It is the only trusted device on this Apple ID, so there is no \
@@ -301,7 +312,8 @@ fn next_step(devices: usize, untried: usize, attempts_left: bool) -> &'static st
         (_, 0, _) => "None of the trusted devices on this Apple ID could be used for \
                       this step.",
         (_, _, true) => "Pick a different trusted device.",
-        (_, _, false) => "Try connecting again with a trusted device you have not tried yet.",
+        (_, _, false) => "To try a trusted device you have not tried yet, start a new \
+                          connection; that means signing in again.",
     }
 }
 
@@ -314,6 +326,68 @@ fn with_next_step(err: PipelineError, next: &str) -> PipelineError {
         }
         PipelineError::DeviceNoShares(m) => PipelineError::DeviceNoShares(format!("{m} {next}")),
         other => other,
+    }
+}
+
+/// Step 6 when rustpush skipped the zone's TLK share for failing its
+/// signature check. No next step: this is our verifier, not the device. Our
+/// encoding of the share's `tlkOwnershipProof` field does not match Apple's, so
+/// every share carrying it fails, whichever device the join went through. Both
+/// prod sessions that reached this (2026-11-30..12-03) skipped all 20 shares,
+/// each with that field, so "try another device" would cost the user a new
+/// sign-in and 2FA code to fail the same way.
+const ZONE_KEY_UNVERIFIED: &str =
+    "The device passcode worked and this connection joined your iCloud Keychain, \
+     but the keychain key Find My needs came in a share that failed a signature \
+     check on our side, so your Find My data can't be read. This is a problem on \
+     our side, not a wrong passcode, and trying another device would not get \
+     past it.";
+
+/// Step 6 when no share for the zone reached us at all. Not called a signature
+/// fault: nothing failed a check, and the zone may be ProtectedCloudStorage
+/// rather than the Find My service's own.
+const ZONE_KEY_NOT_SHARED: &str =
+    "The device passcode worked and this connection joined your iCloud Keychain, \
+     but the keychain key Find My needs did not reach it through the device you \
+     picked, so your Find My data can't be read.";
+
+/// What a step-6 `device_no_shares` tells the user to do next. The session is
+/// over, so another device means a new connection, and the text names the
+/// device the join went through: the next sign-in lists every device again,
+/// and a user unsure which one failed picks it again (one user retried 11
+/// times). Unlike the join's [`next_step`], "every device tried" here means the
+/// others failed the join, not this step.
+fn step6_next_step(devices: usize, untried: usize, joined: &str) -> String {
+    match (devices, untried) {
+        (..=1, _) => next_step(devices, untried, false).to_string(),
+        (_, 0) => "The other trusted devices on this Apple ID could not join the trust \
+                   circle earlier in this connection, so none is left to try. Signing in \
+                   to this Apple ID on another iPhone, iPad or Mac with a passcode set \
+                   would give one."
+            .to_string(),
+        _ => format!(
+            "To try a trusted device other than {joined}, start a new connection; that \
+             means signing in again."
+        ),
+    }
+}
+
+/// Which `PipelineError` a failed step-6 zone encryption config becomes.
+///
+/// A zone missing its class key takes the join's codes. A missing share gets
+/// [`step6_next_step`]'s advice; a share that failed our signature check gets
+/// none, see [`ZONE_KEY_UNVERIFIED`]. Until rustpush returned `ZoneKeyMissing`
+/// it panicked the export task, which the server reported as `extractor_panic`.
+/// Anything else stays `apple_error`.
+fn zone_config_error(e: &PushError, next: &str) -> PipelineError {
+    match e {
+        PushError::ZoneKeyMissing { reason: ZoneKeyMissingReason::ShareFailedSignature, .. } => {
+            PipelineError::TrustCircleSignature(ZONE_KEY_UNVERIFIED.into())
+        }
+        PushError::ZoneKeyMissing { reason: ZoneKeyMissingReason::NoShare, .. } => {
+            with_next_step(PipelineError::DeviceNoShares(ZONE_KEY_NOT_SHARED.into()), next)
+        }
+        e => PipelineError::Apple(format!("Zone encryption config failed: {e}")),
     }
 }
 
@@ -752,6 +826,8 @@ pub async fn run_export(
     // the device, so the same one fails the same way and would spend an attempt.
     // The index the driver returns is into what it was offered.
     let mut untried: Vec<usize> = (0..bottles.len()).collect();
+    // Which device the join went through, for step 6's advice.
+    let mut joined = None;
     for attempt in 1..=MAX_JOIN_ATTEMPTS {
         let offered: Vec<DeviceInfo> = untried.iter().map(|&i| devices[i].clone()).collect();
         let pick = io.choose_bottle(&offered).inspect_err(|e| {
@@ -789,6 +865,7 @@ pub async fn run_export(
             .await
         else {
             log!("  Joined keychain trust circle in {:.1}s!", join_started.elapsed().as_secs_f32());
+            joined = Some(bottle_idx);
             break;
         };
 
@@ -865,8 +942,10 @@ pub async fn run_export(
         .get_zone_encryption_config(&beacon_zone, &keychain, &FIND_MY_SERVICE)
         .await
         .map_err(|e| {
-            step_failed!("[6/7] zone encryption config", PipelineError::Apple,
-                         "Zone encryption config failed", e)
+            log!("!! FAILED at [6/7] zone encryption config after {:.1}s: {} [{:?}]",
+                 started.elapsed().as_secs_f32(), e, e);
+            let joined_name = joined.map_or("the device you picked", |i| devices[i].name.as_str());
+            zone_config_error(&e, &step6_next_step(devices.len(), untried.len(), joined_name))
         })?;
 
     let mut beacon_records: HashMap<String, MasterBeaconRecord> = HashMap::new();
@@ -1470,11 +1549,97 @@ mod tests {
         assert!(!next_step(3, 0, true).contains("different"));
         assert!(next_step(3, 1, true).contains("different trusted device"));
         assert!(next_step(3, 1, false).contains("not tried yet"));
+        // No attempts left means the session is over: another device costs a
+        // new sign-in, password and 2FA, and the user must hear that up front.
+        assert!(next_step(3, 1, false).contains("signing in again"));
         // Appended only to the device-side failures.
         let e = with_next_step(PipelineError::DeviceNoShares("No shares.".into()), "Next.");
         assert_eq!(e.to_string(), "No shares. Next.");
         let e = with_next_step(PipelineError::Apple("Down.".into()), "Next.");
         assert_eq!(e.to_string(), "Down.");
+    }
+
+    fn zone_key_missing(reason: ZoneKeyMissingReason) -> PushError {
+        PushError::ZoneKeyMissing { zone: "Manatee".into(), reason }
+    }
+
+    /// Step 6 panicked with "Insert class key not found" until rustpush
+    /// returned `ZoneKeyMissing`; prod hit it 14 times on 2026-11-30..12-03,
+    /// one user retrying 11 times. Only a share that failed its check is a
+    /// signature fault. A zone nobody sent a share for must not send the user
+    /// (or us) chasing a signature bug that is not there.
+    #[test]
+    fn a_zone_missing_its_key_is_a_signature_fault_only_when_its_share_failed_one() {
+        let next = &step6_next_step(3, 1, "iPhone");
+
+        let skipped = zone_config_error(&zone_key_missing(ZoneKeyMissingReason::ShareFailedSignature), next);
+        assert_eq!(skipped.code(), TRUST_CIRCLE_SIGNATURE);
+        assert_eq!(skipped.to_string(), ZONE_KEY_UNVERIFIED);
+
+        let never_sent = zone_config_error(&zone_key_missing(ZoneKeyMissingReason::NoShare), next);
+        assert_eq!(never_sent.code(), "device_no_shares");
+        assert!(!never_sent.to_string().contains("signature"), "{never_sent}");
+        assert_eq!(never_sent.to_string(), format!("{ZONE_KEY_NOT_SHARED} {next}"));
+
+        // Any other failure here is still Apple's, with rustpush's own text kept.
+        let other = zone_config_error(&PushError::NotInClique, next);
+        assert_eq!(other.code(), "apple_error");
+        assert_eq!(other.to_string(), "Zone encryption config failed: Not in clique!");
+    }
+
+    /// A one-device account told to "try a different trusted device" goes
+    /// looking for a device it does not have (user 139).
+    #[test]
+    fn a_zone_missing_its_key_on_a_one_device_account_names_no_other_device() {
+        let e = zone_config_error(&zone_key_missing(ZoneKeyMissingReason::NoShare),
+                                  &step6_next_step(1, 0, "iPhone"));
+        assert!(e.to_string().contains("only trusted device"), "{e}");
+        assert!(!e.to_string().contains("other than"), "{e}");
+    }
+
+    /// Our verifier fails every share carrying `tlkOwnershipProof`, whichever
+    /// device sent it. Sending the user to sign in again with another device
+    /// costs them a 2FA code to fail the same way, so no device advice at all.
+    #[test]
+    fn a_share_that_failed_our_signature_check_sends_no_one_to_another_device() {
+        for (devices, untried) in [(1, 0), (3, 0), (3, 2)] {
+            let next = step6_next_step(devices, untried, "iPhone");
+            let e = zone_config_error(&zone_key_missing(ZoneKeyMissingReason::ShareFailedSignature), &next);
+            assert!(!e.to_string().contains("new connection"), "{e}");
+            assert!(e.to_string().contains("would not get past it"), "{e}");
+        }
+    }
+
+    /// The next sign-in lists every device again, so the advice names the one
+    /// that already failed; and once every device has been tried, it says the
+    /// others failed the join rather than "could not be used for this step".
+    #[test]
+    fn step_6_advice_names_the_device_that_failed_and_why_none_is_left() {
+        let some_left = step6_next_step(3, 1, "Grega's iPhone");
+        assert!(some_left.contains("other than Grega's iPhone"), "{some_left}");
+        assert!(some_left.contains("signing in again"), "{some_left}");
+
+        let none_left = step6_next_step(3, 0, "Grega's iPhone");
+        assert!(none_left.contains("could not join"), "{none_left}");
+        assert!(!none_left.contains("this step"), "{none_left}");
+    }
+
+    /// Step 6 needs a live CloudKit session, so no test can drive the call
+    /// itself; this reads it from the source instead. Put back to
+    /// `step_failed!(..., PipelineError::Apple, ...)`, a `ZoneKeyMissing` would
+    /// reach the user as `apple_error` again and every test above still pass.
+    #[test]
+    fn step_6_maps_its_zone_config_failure_through_zone_config_error() {
+        let src = include_str!("pipeline.rs");
+        let run = &src[src.find("pub async fn run_export(").expect("run_export")..];
+        let call = &run[run.find(".get_zone_encryption_config(").expect("the step-6 call")..];
+        let handling: String = call[..call.find(")?;").expect("the end of the step-6 call")]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(handling.contains("zone_config_error("), "{handling}");
+        assert!(!handling.contains("PipelineError::Apple"), "{handling}");
     }
 
     #[test]

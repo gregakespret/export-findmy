@@ -240,7 +240,7 @@ which signature failed. `device_no_shares` means the chosen device has no
 keychain key shares to join with. Prompting for the passcode again resolves
 neither; the user should try a different trusted device.
 
-**Neither ends the attempt.** When an untried device
+**At the join, neither ends the attempt.** When an untried device
 is available, `POST /escrow` answers with the session still live and the body
 carries `"retryable": true`, `"state": "awaiting_passcode"` and a `devices`
 list of the devices not yet tried — the login and 2FA are still held, so the
@@ -251,6 +251,14 @@ the session as any other failure does. On an account with one trusted device,
 its `detail` says so instead of suggesting another device. A client that
 ignores `retryable` and treats the 409 as fatal still behaves correctly, just
 less kindly.
+
+The same two codes can also come after a successful join, while the export
+reads the Find My keys, when a keychain zone the export needs has no key.
+These end the session. `trust_circle_signature` then means the zone's key
+share failed our signature check, which fails the same way for every device,
+so `detail` suggests none. `device_no_shares` means no share for the zone
+arrived; `detail` names the device the join went through and, when another
+device is left, says that trying it means signing in again.
 
 ## Output format
 
