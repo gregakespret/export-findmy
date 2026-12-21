@@ -959,9 +959,10 @@ fn beacon_json(b: &BeaconExport) -> serde_json::Value {
 fn status_for(code: &str) -> StatusCode {
     match code {
         "bad_credentials" | BAD_2FA_CODE => StatusCode::UNAUTHORIZED,
-        // Apple refusing this account until its owner unlocks it: a 401 would
-        // say "retype", and nothing the caller sends gets past the lock.
-        "account_locked" => StatusCode::FORBIDDEN,
+        // Apple refusing this account (locked, or refused on our sign-in
+        // device): a 401 would say "retype", and nothing the caller sends gets
+        // past either.
+        "account_locked" | "signin_device_refused" => StatusCode::FORBIDDEN,
         "bad_passcode" | "bad_device_index" | "no_bottles" | "unknown_phone" => {
             StatusCode::BAD_REQUEST
         }
@@ -1073,6 +1074,8 @@ mod tests {
         // 401 that `bad_credentials` gets.
         assert_eq!(status_for("signin_refused"), StatusCode::BAD_GATEWAY);
         assert_eq!(status_for("account_locked"), StatusCode::FORBIDDEN);
+        // Apple refusing this Apple ID on our device: a 401 would say "retype".
+        assert_eq!(status_for("signin_device_refused"), StatusCode::FORBIDDEN);
         assert_eq!(status_for("bad_passcode"), StatusCode::BAD_REQUEST);
         assert_eq!(status_for("trust_circle_signature"), StatusCode::CONFLICT);
         // The passcode worked here too; a 400 would tell the user to retype it.
