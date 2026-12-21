@@ -1150,7 +1150,7 @@ mod tests {
     fn a_text_gets_max_code_tries_codes_then_the_sign_in_fails() {
         let io = CodeAsks(std::sync::Mutex::new(0));
         let prompt = |refused| TfaPrompt {
-            refused, phones: &[], texted: None, apple_default: None, texts: 1, switch_refused: None,
+            refused, phones: &[], texted: None, receipt: None, apple_default: None, texts: 1, switch_refused: None,
         };
         for refused in 0..MAX_CODE_TRIES {
             assert!(next_code(&io, prompt(refused)).is_some(), "{refused}");
@@ -1170,7 +1170,7 @@ mod tests {
         .unwrap();
         let texted = Some(icloud_auth::PhoneChoice { id: 3, reason: icloud_auth::PhoneReason::AppleDefault });
         let prompt = TfaPrompt {
-            refused: 0, phones: &phones, texted, apple_default: Some(3), texts: 1, switch_refused: None,
+            refused: 0, phones: &phones, texted, receipt: None, apple_default: Some(3), texts: 1, switch_refused: None,
         };
         let ids: Vec<u32> = other_phones(&prompt).map(|p| p.id).collect();
         assert_eq!(ids, [2]);
@@ -1187,7 +1187,7 @@ mod tests {
         .unwrap();
         let texted = Some(icloud_auth::PhoneChoice { id: 3, reason: icloud_auth::PhoneReason::UserSwitch });
         let after = |texts| TfaPrompt {
-            refused: 0, phones: &phones, texted, apple_default: None, texts, switch_refused: None,
+            refused: 0, phones: &phones, texted, receipt: None, apple_default: None, texts, switch_refused: None,
         };
         // The first text plus MAX_PHONE_SWITCHES - 1 switches: one more allowed.
         assert_eq!(other_phones(&after(MAX_PHONE_SWITCHES)).count(), 1);
