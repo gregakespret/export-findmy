@@ -164,7 +164,7 @@ Each `beacon` returns the same key material as the plist output, base64-encoded
 `{"error":"<code>","detail":"<message>"}` with codes `bad_credentials`
 (a wrong password *or* a wrong 2FA code — Apple judged what was typed and
 rejected it; at sign-in only Apple's -22406 and -20101 mean that, and any
-other sign-in code is `apple_error`), `bad_2fa_code`, `unknown_phone`, `signin_refused`, `account_locked`, `bad_passcode`, `trust_circle_signature`, `device_no_shares`, `bad_device_index`,
+other sign-in code is `apple_error`), `bad_2fa_code`, `unknown_phone`, `signin_refused`, `account_locked`, `signin_device_refused`, `bad_passcode`, `trust_circle_signature`, `device_no_shares`, `bad_device_index`,
 `no_bottles`, `wrong_step`, `session_not_found`, `session_expired`,
 `sms_refused`, `anisette_unavailable`, `extractor_panic`, `apple_error`.
 
@@ -228,6 +228,12 @@ anisette every v3 server runs; a Mac's anisette, through
 security reasons, often after several wrong passwords, and no password works
 until its owner unlocks it at iforgot.apple.com. `detail` carries Apple's own
 text, which says so.
+
+`signin_device_refused` (HTTP 403) is Apple's -38607 at the SMS code: "This
+device is already associated with other accounts in the Apple Developer
+Program". The code was not the problem, so retyping cannot help. The device is
+the one the sign-in runs from (the anisette machine), not the user's, so
+`detail` is our own text rather than Apple's "use a different device".
 
 `bad_passcode` (HTTP 400) is only Apple's escrow refusing the passcode itself
 (status -6015, "Credential is not verified."). Two join failures come after

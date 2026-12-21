@@ -114,6 +114,14 @@ pub enum PipelineError {
     /// iforgot.apple.com. Kept apart from `BadCredentials` because that 401
     /// tells the user to retype, and every retry only meets the lock again.
     AccountLocked(String),
+    /// Apple's -38607 at the SMS code ("This device is already associated with
+    /// other accounts in the Apple Developer Program..."): Apple refusing the
+    /// device the sign-in runs from (the anisette machine) for this Apple ID,
+    /// after the code. Kept apart from `BadCredentials` because that 401 told
+    /// the user the code was wrong, and one customer retyped correct codes
+    /// fourteen times into it (2026-12-18). Account-bound, not an outage: it
+    /// came back for one Apple ID while every other sign-in got through.
+    SigninDeviceRefused(String),
     BadPasscode(String),
     /// The trust-circle join failed a *signature* check, not the passcode. Kept
     /// apart from `BadPasscode` because the two need opposite advice: this one
@@ -157,6 +165,7 @@ impl PipelineError {
             PipelineError::BadCredentials(_) => "bad_credentials",
             PipelineError::SigninRefused(_) => "signin_refused",
             PipelineError::AccountLocked(_) => "account_locked",
+            PipelineError::SigninDeviceRefused(_) => "signin_device_refused",
             PipelineError::BadPasscode(_) => "bad_passcode",
             PipelineError::TrustCircleSignature(_) => TRUST_CIRCLE_SIGNATURE,
             PipelineError::DeviceNoShares(_) => "device_no_shares",
@@ -178,6 +187,7 @@ impl std::fmt::Display for PipelineError {
             PipelineError::BadCredentials(m) => write!(f, "{m}"),
             PipelineError::SigninRefused(m) => write!(f, "{m}"),
             PipelineError::AccountLocked(m) => write!(f, "{m}"),
+            PipelineError::SigninDeviceRefused(m) => write!(f, "{m}"),
             PipelineError::BadPasscode(m) => write!(f, "{m}"),
             PipelineError::TrustCircleSignature(m) => write!(f, "{m}"),
             PipelineError::DeviceNoShares(m) => write!(f, "{m}"),
@@ -430,6 +440,16 @@ fn login_error(e: &icloud_auth::Error) -> PipelineError {
         E::AuthSrpWithMessage(-20209, _) => {
             PipelineError::AccountLocked(format!("Apple sign-in failed: {e}"))
         }
+        // Apple's own text ends "Please use a different device", which reads as
+        // the user's phone or Mac; the device it means is ours, so it is not
+        // passed through.
+        E::AuthSrpWithMessage(-38607, _) => PipelineError::SigninDeviceRefused(
+            "Apple refused this sign-in after the verification code (Apple error \
+             -38607). Apple says the device the sign-in runs from is already linked \
+             to other accounts in the Apple Developer Program. This is not Apple \
+             saying your code is wrong, so entering it again won't help."
+                .to_string(),
+        ),
         // Apple looked at the password and said no: `check_error` raises
         // `AuthSrpWithMessage` on a 200 with `ec != 0`, carrying wording more
         // specific than anything we would write, so it is passed through. Only
@@ -438,15 +458,15 @@ fn login_error(e: &icloud_auth::Error) -> PipelineError {
         // -20101 "Your Apple ID or password was incorrect." — because this arm
         // is a 401 the client files as the user's fault, which never alerts.
         //
-        // `Bad2faCode` is the known soft spot in that rule. Its one raise site
-        // is `if res.status() != 200` on `/auth/verify/phone/securitycode`, so
-        // a 5xx there still reports a correct SMS code as a wrong one. Kept
-        // here because that endpoint answers a wrong code far more often than
-        // it breaks, and the two are indistinguishable from this side; closing
-        // it properly means splitting the status check upstream in rustpush.
-        // The trusted-device path (`verify_2fa`, through `check_error`) is not
-        // reached from `login`, which texts a code instead, so a wrong code
-        // never arrives as `AuthSrpWithMessage`.
+        // `Bad2faCode` is a refusal of the SMS code at
+        // `/auth/verify/phone/securitycode` that Apple filed as -21669 (the
+        // last wrong code it would take for the text) or gave no reason for (a
+        // 5xx page). Any other reason Apple names there arrives as
+        // `AuthSrpWithMessage` with its code, like -38607 above, so a refusal
+        // that is not about the code no longer reads as a wrong one; only the
+        // reasonless 5xx still can. The trusted-device path (`verify_2fa`,
+        // through `check_error`) is not reached from `login`, which texts a
+        // code instead.
         //
         // `IncorrectCode` is the retypable kind of wrong code, which `login`
         // answers by asking for the code again; it reaches here only from a
@@ -1470,6 +1490,29 @@ mod tests {
         assert_eq!(login_error(&wrong).code(), "bad_credentials");
     }
 
+    /// On 2026-12-18 one Apple ID got -38607 at the SMS code on all fourteen
+    /// sign-ins in two hours. As `bad_credentials` each said "Bad 2fa code",
+    /// and the customer kept retyping codes that were right. Apple's text is
+    /// verbatim from the production log.
+    #[test]
+    fn login_error_does_not_call_a_refused_device_a_wrong_code() {
+        use icloud_auth::Error as E;
+        let e = E::AuthSrpWithMessage(
+            -38607,
+            "This device is already associated with other accounts in the Apple \
+             Developer Program or the Apple Developer Enterprise Program. Please use a \
+             different device."
+                .into(),
+        );
+        let mapped = login_error(&e);
+        assert_eq!(mapped.code(), "signin_device_refused");
+        let text = mapped.to_string();
+        assert!(text.contains("-38607") && text.contains("won't help"), "{text}");
+        // "Use a different device" means our anisette machine, not anything the
+        // user owns; passed through, it would send them to another phone.
+        assert!(!text.contains("different device"), "{text}");
+    }
+
     #[test]
     fn escrow_error_shows_apples_message_not_the_reply_blob() {
         // The reply a user hit on 2026-10-18: the base64 respBlob was printed
@@ -1647,6 +1690,7 @@ mod tests {
         assert_eq!(PipelineError::BadCredentials("x".into()).code(), "bad_credentials");
         assert_eq!(PipelineError::SigninRefused("x".into()).code(), "signin_refused");
         assert_eq!(PipelineError::AccountLocked("x".into()).code(), "account_locked");
+        assert_eq!(PipelineError::SigninDeviceRefused("x".into()).code(), "signin_device_refused");
         assert_eq!(PipelineError::BadPasscode("x".into()).code(), "bad_passcode");
         // Distinct from bad_passcode on purpose: a client that tells the user to
         // re-enter their passcode here would be telling them to retry the one
