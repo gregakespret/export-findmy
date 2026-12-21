@@ -1944,8 +1944,8 @@ mod tests {
     /// replies take, with made-up values: masked numbers, a recovery URL with the
     /// account's email in it, and digits that must not reach a log.
     fn accepted_send(cooldown: bool) -> String {
-        let phone = json!({"numberWithDialCode": "+386 •• ••• ••75", "obfuscatedNumber": "•• ••• ••75",
-                           "lastTwoDigits": "75", "pushMode": "sms", "id": 5});
+        let phone = json!({"numberWithDialCode": "+44 ••••• ••••58", "obfuscatedNumber": "••••• ••••58",
+                           "lastTwoDigits": "58", "pushMode": "sms", "id": 4});
         json!({
             "trustedPhoneNumbers": [phone], "phoneNumber": phone, "trustedPhoneNumber": phone,
             "securityCode": {"length": 6, "tooManyCodesSent": false, "tooManyCodesValidated": false,
@@ -1959,7 +1959,7 @@ mod tests {
 
     fn one_phone() -> Vec<TrustedPhoneNumber> {
         serde_json::from_value(json!([
-            {"numberWithDialCode": "+386 •• ••• ••75", "lastTwoDigits": "75", "pushMode": "sms", "id": 5},
+            {"numberWithDialCode": "+44 ••••• ••••58", "lastTwoDigits": "58", "pushMode": "sms", "id": 4},
         ]))
         .unwrap()
     }
@@ -1971,10 +1971,10 @@ mod tests {
         // is in its reply to each send, so the line carries that reply's flags.
         let phones = one_phone();
         let receipt = SmsSendReceipt::from_reply(200, &accepted_send(true));
-        let prompt = TfaPrompt { receipt: Some(&receipt), apple_default: Some(5), ..texted(&phones, 5, PhoneReason::AppleDefault) };
+        let prompt = TfaPrompt { receipt: Some(&receipt), apple_default: Some(4), ..texted(&phones, 4, PhoneReason::AppleDefault) };
         assert_eq!(
             sms_phone_line(&prompt),
-            "SMS_PHONE phones=[5:75:sms:+386] apple_default=5 texted=5 reason=apple_default \
+            "SMS_PHONE phones=[4:58:sms:+44] apple_default=4 texted=4 reason=apple_default \
              status=200 mode=sms push_mode=sms code_length=6 tooManyCodesSent=false \
              tooManyCodesValidated=false securityCodeLocked=false securityCodeCooldown=true"
         );
