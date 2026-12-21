@@ -1087,7 +1087,7 @@ mod tests {
         assert_eq!(status_for("apple_error"), StatusCode::BAD_GATEWAY);
         // Split out of `apple_error` by code only: retyping fixes none of them,
         // and a client that switches on status must see no change.
-        for code in ["sms_refused", "anisette_unavailable", "extractor_panic"] {
+        for code in ["sms_refused", "anisette_unavailable", "apple_unavailable", "extractor_panic"] {
             assert_eq!(status_for(code), StatusCode::BAD_GATEWAY, "{code}");
         }
     }
