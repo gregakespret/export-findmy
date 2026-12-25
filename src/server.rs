@@ -167,20 +167,45 @@ fn reason_name(reason: PhoneReason) -> &'static str {
     }
 }
 
-/// The `SMS_PHONE` record of which phone a new text went to and why: each phone
-/// as id:last-two-digits, Apple's default, the texted id, the reason. The
-/// library's own lines about this are info-level, which production's filter
-/// drops, so without this a code sent to the wrong person cannot be told from
-/// a user who never looked.
+/// The `SMS_PHONE` record of which phone a new text went to, why, and what
+/// Apple's reply to that text said: each phone as
+/// id:last-two-digits:pushMode:dial-code, Apple's default, the texted id, the
+/// reason, then the reply's status, mode, pushMode, code length and
+/// `securityCode` flags (`?` where Apple left one out). Never the reply or a
+/// number beyond its last two digits and dial code. The library's own lines
+/// about this are info-level, which production's filter drops, so without this
+/// a code sent to the wrong person cannot be told from a user who never looked,
+/// nor a send Apple held back from one that never arrived.
 fn sms_phone_line(prompt: &TfaPrompt<'_>) -> String {
-    let phones: Vec<String> = prompt.phones.iter().map(|p| format!("{}:{}", p.id, p.last_two_digits)).collect();
+    let known = |v: Option<&str>| v.unwrap_or("?").to_string();
+    let phones: Vec<String> = prompt
+        .phones
+        .iter()
+        .map(|p| format!("{}:{}:{}:{}", p.id, p.last_two_digits, known(p.push_mode_word()), known(p.dial_code())))
+        .collect();
     let or_none = |id: Option<u32>| id.map_or("none".to_string(), |id| id.to_string());
+    let reply = match prompt.receipt {
+        None => "status=none".to_string(),
+        Some(r) => {
+            let flags: Vec<String> =
+                r.flags.iter().map(|(name, v)| format!("{name}={}", v.map_or("?".to_string(), |v| v.to_string()))).collect();
+            format!(
+                "status={} mode={} push_mode={} code_length={} {}",
+                r.status,
+                known(r.mode.as_deref()),
+                known(r.push_mode.as_deref()),
+                r.code_length.map_or("?".to_string(), |n| n.to_string()),
+                flags.join(" "),
+            )
+        }
+    };
     format!(
-        "SMS_PHONE phones=[{}] apple_default={} texted={} reason={}",
+        "SMS_PHONE phones=[{}] apple_default={} texted={} reason={} {}",
         phones.join(","),
         or_none(prompt.apple_default),
         or_none(prompt.texted.map(|t| t.id)),
         prompt.texted.map_or("none", |t| reason_name(t.reason)),
+        reply,
     )
 }
 
@@ -1059,7 +1084,7 @@ pub async fn serve(port: u16, anisette: AnisetteServer) -> Result<(), Box<dyn st
 #[cfg(test)]
 mod tests {
     use super::*;
-    use icloud_auth::{PhoneChoice, SwitchRefused, TrustedPhoneNumber};
+    use icloud_auth::{PhoneChoice, SmsSendReceipt, SwitchRefused, TrustedPhoneNumber};
     use tower::ServiceExt; // oneshot
 
     #[test]
@@ -1174,7 +1199,8 @@ mod tests {
 
     /// The login's first ask for a code: nothing refused yet.
     const FIRST_ASK: TfaPrompt<'static> = TfaPrompt {
-        refused: 0, phones: &[], texted: None, apple_default: None, texts: 1, switch_refused: None,
+        refused: 0, phones: &[], texted: None, receipt: None, apple_default: None, texts: 1,
+        switch_refused: None,
     };
 
     fn awaiting_tfa(sent_to: Option<String>) -> Step {
@@ -1201,6 +1227,7 @@ mod tests {
             refused: 0,
             phones,
             texted: Some(PhoneChoice { id, reason }),
+            receipt: None,
             apple_default: Some(3),
             texts: if reason == PhoneReason::UserSwitch { 2 } else { 1 },
             switch_refused: None,
@@ -1904,7 +1931,7 @@ mod tests {
         let phones = two_phones();
         assert_eq!(
             sms_phone_line(&texted(&phones, 3, PhoneReason::AppleDefault)),
-            "SMS_PHONE phones=[2:34,3:12] apple_default=3 texted=3 reason=apple_default"
+            "SMS_PHONE phones=[2:34:sms:+386,3:12:sms:+1] apple_default=3 texted=3 reason=apple_default status=none"
         );
         let blind = TfaPrompt {
             texted: Some(PhoneChoice { id: 1, reason: PhoneReason::LookupFailed }),
@@ -1912,8 +1939,72 @@ mod tests {
         };
         assert_eq!(
             sms_phone_line(&blind),
-            "SMS_PHONE phones=[] apple_default=none texted=1 reason=lookup_failed"
+            "SMS_PHONE phones=[] apple_default=none texted=1 reason=lookup_failed status=none"
         );
+    }
+
+    /// Apple's reply to an accepted `PUT /auth/verify/phone`, in the shape its 2FA
+    /// replies take, with made-up values: masked numbers, a recovery URL with the
+    /// account's email in it, and digits that must not reach a log.
+    fn accepted_send(cooldown: bool) -> String {
+        let phone = json!({"numberWithDialCode": "+44 ••••• ••••58", "obfuscatedNumber": "••••• ••••58",
+                           "lastTwoDigits": "58", "pushMode": "sms", "id": 4});
+        json!({
+            "trustedPhoneNumbers": [phone], "phoneNumber": phone, "trustedPhoneNumber": phone,
+            "securityCode": {"length": 6, "tooManyCodesSent": false, "tooManyCodesValidated": false,
+                             "securityCodeLocked": false, "securityCodeCooldown": cooldown},
+            "mode": "sms", "type": "verification", "authenticationType": "hsa2", "hsa2Account": true,
+            "recoveryUrl": "https://iforgot.apple.com/phone/add?prs_account_nm=jane.doe%40example.com&appId=142",
+            "aboutTwoFactorAuthenticationUrl": "https://support.apple.com/kb/HT204921",
+        })
+        .to_string()
+    }
+
+    fn one_phone() -> Vec<TrustedPhoneNumber> {
+        serde_json::from_value(json!([
+            {"numberWithDialCode": "+44 ••••• ••••58", "lastTwoDigits": "58", "pushMode": "sms", "id": 4},
+        ]))
+        .unwrap()
+    }
+
+    #[test]
+    fn sms_phone_line_records_apples_reply_to_the_send() {
+        // A user with one trusted phone said no text came, after three sends
+        // Apple accepted. Whether Apple flagged them (a send limit, a cooldown)
+        // is in its reply to each send, so the line carries that reply's flags.
+        let phones = one_phone();
+        let receipt = SmsSendReceipt::from_reply(200, &accepted_send(true));
+        let prompt = TfaPrompt { receipt: Some(&receipt), apple_default: Some(4), ..texted(&phones, 4, PhoneReason::AppleDefault) };
+        assert_eq!(
+            sms_phone_line(&prompt),
+            "SMS_PHONE phones=[4:58:sms:+44] apple_default=4 texted=4 reason=apple_default \
+             status=200 mode=sms push_mode=sms code_length=6 tooManyCodesSent=false \
+             tooManyCodesValidated=false securityCodeLocked=false securityCodeCooldown=true"
+        );
+        // A reply that was not JSON says so with `?`, not with a false it never sent.
+        let unread = SmsSendReceipt::from_reply(201, "");
+        let line = sms_phone_line(&TfaPrompt { receipt: Some(&unread), ..prompt });
+        assert!(line.ends_with("status=201 mode=? push_mode=? code_length=? tooManyCodesSent=? \
+             tooManyCodesValidated=? securityCodeLocked=? securityCodeCooldown=?"), "{line}");
+    }
+
+    #[test]
+    fn sms_phone_line_keeps_the_number_and_email_out() {
+        // Apple's 2FA replies carry the masked numbers and URL-encoded emails, and
+        // production logs are read by people and tools. Every digit run the line
+        // has must be one of the fields it means to log: an id, the last two
+        // digits, a dial code, the HTTP status, the code length.
+        let phones = two_phones();
+        let receipt = SmsSendReceipt::from_reply(200, &accepted_send(false));
+        let line = sms_phone_line(&TfaPrompt { receipt: Some(&receipt), ..texted(&phones, 3, PhoneReason::UserSwitch) });
+        assert!(!line.contains('@') && !line.contains("%40"), "{line}");
+        // The masked number holds only allowed digits, so the digit check alone
+        // would pass it; its mask is what shows the number got in.
+        assert!(!line.contains('•'), "{line}");
+        let allowed = ["2", "3", "34", "12", "386", "1", "200", "6"];
+        for run in line.split(|c: char| !c.is_ascii_digit()).filter(|r| !r.is_empty()) {
+            assert!(allowed.contains(&run), "{run:?} is not a field the line logs: {line}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

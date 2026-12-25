@@ -144,11 +144,13 @@ pub enum PipelineError {
     NoBottles,
     /// Apple accepted the password, then refused to text the 2FA code: a 423 on
     /// `PUT /auth/verify/phone`, its "This phone number cannot be used at this
-    /// time" and "Enter the last code you received or try again later". Kept
-    /// apart from `Apple` because nothing on either side is broken — the number
-    /// is under a send limit only time lifts, and an immediate retry is refused
-    /// the same way (production saw four in one minute) — so a client should
-    /// tell the user to wait, not page whoever runs it.
+    /// time" and "Enter the last code you received or try again later", or its
+    /// -28248 "Verification codes can't be sent to this phone number at this
+    /// time", which comes on a 500. Kept apart from `Apple` because nothing on
+    /// either side is broken — the number is under a send limit only time
+    /// lifts, and an immediate retry is refused the same way (production saw
+    /// four in one minute) — so a client should tell the user to wait, not page
+    /// whoever runs it.
     SmsRefused(String),
     /// Our anisette provisioning host failed — see [`LOGIN_ANISETTE`]. Not
     /// `Apple`: a client that reads `apple_error` as "Apple is refusing us"
@@ -505,14 +507,15 @@ fn login_error(e: &icloud_auth::Error) -> PipelineError {
         // a fixed line naming the step; both beat `LOGIN_UPSTREAM`'s "wait a
         // minute", which sent users into a retry loop Apple kept refusing.
         //
-        // Only a 423 is `sms_refused`: it is the status every refusal in the
-        // production logs carried, and the one that means "locked", not
-        // "broken". Any other status could be Apple's endpoint failing, so it
-        // stays `apple_error` and still alerts.
+        // Two answers are `sms_refused`: a 423, the status that means "locked",
+        // not "broken", and Apple's -28248, which names the phone number as the
+        // reason although it comes on a 500. Any other status or code could be
+        // Apple's endpoint failing, so it stays `apple_error` and still alerts.
         // The reason is shown in parentheses, not as a quote "Apple said":
-        // when the 423 body carries no message, rustpush substitutes its own
+        // when the body carries no message, rustpush substitutes its own
         // fallback sentence, which Apple never wrote.
-        E::SmsSendFailed { status: 423, message } => PipelineError::SmsRefused(format!(
+        E::SmsSendFailed { status: 423, message, .. }
+        | E::SmsSendFailed { code: Some(-28248), message, .. } => PipelineError::SmsRefused(format!(
             "Apple won't text a verification code to your phone right now \
              ({message}). This is a limit on Apple's side, not a problem with \
              your Apple ID or password, so trying again straight away won't \
@@ -572,7 +575,7 @@ const MAX_CODE_TRIES: u32 = 3;
 
 /// How many times one sign-in may switch phones. Enough to reach every phone on
 /// a three-phone account. Not more: each switch is a text toward Apple's send
-/// limit (its 423, which then blocks a fresh sign-in too), and brings three
+/// limit (`sms_refused`, which then blocks a fresh sign-in too), and brings three
 /// fresh code tries toward its lock.
 const MAX_PHONE_SWITCHES: u32 = 2;
 
@@ -1170,7 +1173,7 @@ mod tests {
     fn a_text_gets_max_code_tries_codes_then_the_sign_in_fails() {
         let io = CodeAsks(std::sync::Mutex::new(0));
         let prompt = |refused| TfaPrompt {
-            refused, phones: &[], texted: None, apple_default: None, texts: 1, switch_refused: None,
+            refused, phones: &[], texted: None, receipt: None, apple_default: None, texts: 1, switch_refused: None,
         };
         for refused in 0..MAX_CODE_TRIES {
             assert!(next_code(&io, prompt(refused)).is_some(), "{refused}");
@@ -1190,7 +1193,7 @@ mod tests {
         .unwrap();
         let texted = Some(icloud_auth::PhoneChoice { id: 3, reason: icloud_auth::PhoneReason::AppleDefault });
         let prompt = TfaPrompt {
-            refused: 0, phones: &phones, texted, apple_default: Some(3), texts: 1, switch_refused: None,
+            refused: 0, phones: &phones, texted, receipt: None, apple_default: Some(3), texts: 1, switch_refused: None,
         };
         let ids: Vec<u32> = other_phones(&prompt).map(|p| p.id).collect();
         assert_eq!(ids, [2]);
@@ -1207,7 +1210,7 @@ mod tests {
         .unwrap();
         let texted = Some(icloud_auth::PhoneChoice { id: 3, reason: icloud_auth::PhoneReason::UserSwitch });
         let after = |texts| TfaPrompt {
-            refused: 0, phones: &phones, texted, apple_default: None, texts, switch_refused: None,
+            refused: 0, phones: &phones, texted, receipt: None, apple_default: None, texts, switch_refused: None,
         };
         // The first text plus MAX_PHONE_SWITCHES - 1 switches: one more allowed.
         assert_eq!(other_phones(&after(MAX_PHONE_SWITCHES)).count(), 1);
@@ -1327,10 +1330,12 @@ mod tests {
         // `LOGIN_UPSTREAM` is the load-bearing half — `contains(e)` alone holds
         // by construction of the arm and would still pass if the arm were
         // deleted into the generic bucket, which is the regression to catch.
-        // A refused SMS send at any status but 423 belongs here too: it may be
-        // Apple's endpoint failing rather than a limit, so it must keep alerting.
-        let sms = E::SmsSendFailed { status: 400, message: "Not allowed".into() };
-        for e in [E::ExtraStep("repair".into()), E::FailedGetting2FAConfig, E::HardwareKeyError, sms] {
+        // A refused SMS send that is neither a 423 nor -28248 belongs here too: it
+        // may be Apple's endpoint failing rather than a limit, so it must keep
+        // alerting. The bare 500 is the one a -28248 must not drag along.
+        let sms = E::SmsSendFailed { status: 400, code: Some(-1), message: "Not allowed".into() };
+        let sms_500 = E::SmsSendFailed { status: 500, code: None, message: "Not sent".into() };
+        for e in [E::ExtraStep("repair".into()), E::FailedGetting2FAConfig, E::HardwareKeyError, sms, sms_500] {
             let mapped = login_error(&e);
             assert_ne!(mapped.code(), "bad_credentials", "{e:?} must not blame the password");
             assert_eq!(mapped.code(), "apple_error");
@@ -1360,15 +1365,18 @@ mod tests {
     /// throttled number paged whoever runs the extractor for something only
     /// time fixes, and the user's own retries — four in one minute in the
     /// production log — were each refused the same way. The messages are the
-    /// two Apple actually sent, verbatim.
+    /// ones Apple actually sent, verbatim. The last came on a 500 (2026-12-25,
+    /// one number, three times in a minute, while other accounts got their
+    /// texts), so the status alone does not tell a limit from an outage.
     #[test]
     fn login_error_reports_apples_sms_send_limit_as_its_own_code() {
         use icloud_auth::Error as E;
-        for message in [
-            "This phone number cannot be used at this time. Try again later or choose a different number.",
-            "Enter the last code you received or try again later.",
+        for (status, code, message) in [
+            (423, None, "This phone number cannot be used at this time. Try again later or choose a different number."),
+            (423, None, "Enter the last code you received or try again later."),
+            (500, Some(-28248), "Verification codes can’t be sent to this phone number at this time. Please try again later."),
         ] {
-            let e = E::SmsSendFailed { status: 423, message: message.into() };
+            let e = E::SmsSendFailed { status, code, message: message.into() };
             let mapped = login_error(&e);
             assert_eq!(mapped.code(), "sms_refused", "{e:?}");
             let detail = mapped.to_string();
