@@ -164,7 +164,7 @@ Each `beacon` returns the same key material as the plist output, base64-encoded
 `{"error":"<code>","detail":"<message>"}` with codes `bad_credentials`
 (a wrong password *or* a wrong 2FA code — Apple judged what was typed and
 rejected it; at sign-in only Apple's -22406 and -20101 mean that, and any
-other sign-in code is `apple_error`), `bad_2fa_code`, `unknown_phone`, `signin_refused`, `account_locked`, `bad_passcode`, `trust_circle_signature`, `device_no_shares`, `bad_device_index`,
+other sign-in code is `apple_error`), `bad_2fa_code`, `unknown_phone`, `signin_refused`, `account_locked`, `signin_device_refused`, `bad_passcode`, `trust_circle_signature`, `device_no_shares`, `bad_device_index`,
 `no_bottles`, `wrong_step`, `session_not_found`, `session_expired`,
 `sms_refused`, `anisette_unavailable`, `apple_unavailable`, `extractor_panic`, `apple_error`.
 
@@ -176,10 +176,11 @@ the code) — is
 share `apple_error` have their own code, also HTTP 502, because each needs
 different handling: `apple_unavailable` is Apple's sign-in service answering
 with an HTML error page where a plist was promised (its "503 Service
-Temporarily Unavailable", about one sign-in start in three since 2026-12-18;
-a retry usually gets through), `sms_refused` is Apple declining to text the 2FA code
-(Apple answers the send with its own HTTP 423: a send limit that only waiting
-lifts), `anisette_unavailable` is the anisette provisioning host failing,
+Temporarily Unavailable", about one sign-in start in three from 2026-12-18 to
+2026-12-21; a retry usually gets through), `sms_refused` is Apple declining to
+text the 2FA code (Apple answers the send with its own HTTP 423, or with its
+error -28248: a send limit that only waiting lifts), `anisette_unavailable` is
+the anisette provisioning host failing,
 whether at first contact or mid-login, and `extractor_panic` is a bug in this
 tool. Clients
 must not treat every `POST /sessions` failure as a wrong password: the whole
@@ -213,11 +214,16 @@ the text before, whose code still works: `/sms` answers `sms_refused` with the
 same kept-session body and a `detail` that says so. A sign-in can switch twice;
 after that `other_phones` is empty. Each new text logs one line:
 
-    [sess=…] SMS_PHONE phones=[2:34,3:12] apple_default=3 texted=3 reason=apple_default
+    [sess=…] SMS_PHONE phones=[2:34:sms:+386,3:12:sms:+1] apple_default=3 texted=3 reason=apple_default status=200 mode=sms push_mode=sms code_length=6 tooManyCodesSent=false tooManyCodesValidated=false securityCodeLocked=false securityCodeCooldown=false
 
-with each phone as id and last two digits, and `reason` one of `apple_default`,
-`id_1`, `first_listed`, `lookup_failed` (the phones could not be read; id 1
-blind), `apple_sent` (Apple texted the code itself) or `user_switch`.
+with each phone as id, last two digits, Apple's `pushMode` and the dial code
+(`?` when Apple's shape was not the expected one), and `reason` one of
+`apple_default`, `id_1`, `first_listed`, `lookup_failed` (the phones could not
+be read; id 1 blind), `apple_sent` (Apple texted the code itself) or
+`user_switch`. The rest is what Apple's reply to that text said: its HTTP status
+(a 201 for `apple_sent`), `mode`, `pushMode`, the code's length and the
+`securityCode` flags, each `?` when the reply left it out. The reply itself is
+never logged: it carries the masked numbers and the account's email.
 
 `signin_refused` (HTTP 502) is Apple turning the sign-in itself away with
 -80045 "This action cannot be completed at this time." or -22410 "This
@@ -231,6 +237,12 @@ anisette every v3 server runs; a Mac's anisette, through
 security reasons, often after several wrong passwords, and no password works
 until its owner unlocks it at iforgot.apple.com. `detail` carries Apple's own
 text, which says so.
+
+`signin_device_refused` (HTTP 403) is Apple's -38607 at the SMS code: "This
+device is already associated with other accounts in the Apple Developer
+Program". The code was not the problem, so retyping cannot help. The device is
+the one the sign-in runs from (the anisette machine), not the user's, so
+`detail` is our own text rather than Apple's "use a different device".
 
 `bad_passcode` (HTTP 400) is only Apple's escrow refusing the passcode itself
 (status -6015, "Credential is not verified."). Two join failures come after
