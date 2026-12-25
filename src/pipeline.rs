@@ -156,6 +156,13 @@ pub enum PipelineError {
     /// `Apple`: a client that reads `apple_error` as "Apple is refusing us"
     /// looks for the outage in the wrong place.
     AnisetteUnavailable,
+    /// Apple's sign-in service answered with an HTML error page where a plist
+    /// was promised (`icloud_auth::Error::PlistError`): its "503 Service
+    /// Temporarily Unavailable", which from 2026-12-18 to 2026-12-21 came back for
+    /// about one sign-in start in three. Kept apart from `Apple` so a client can
+    /// alert on it alone: under `apple_error` it shared one label with every
+    /// sign-in code we do not know, -20970 from mistyped Apple IDs included.
+    AppleUnavailable,
     Apple(String),
     Aborted,
 }
@@ -175,6 +182,7 @@ impl PipelineError {
             PipelineError::NoBottles => "no_bottles",
             PipelineError::SmsRefused(_) => "sms_refused",
             PipelineError::AnisetteUnavailable => "anisette_unavailable",
+            PipelineError::AppleUnavailable => "apple_unavailable",
             PipelineError::Apple(_) => "apple_error",
             // Aborted is a local input timeout/cancellation, not an Apple fault —
             // the attempt lapsed, so report it as an expired session (410).
@@ -199,6 +207,7 @@ impl std::fmt::Display for PipelineError {
             }
             PipelineError::SmsRefused(m) => write!(f, "{m}"),
             PipelineError::AnisetteUnavailable => write!(f, "{LOGIN_ANISETTE}"),
+            PipelineError::AppleUnavailable => write!(f, "{LOGIN_UPSTREAM}"),
             PipelineError::Apple(m) => write!(f, "{m}"),
             PipelineError::Aborted => write!(f, "The connection attempt was cancelled."),
         }
@@ -525,13 +534,15 @@ fn login_error(e: &icloud_auth::Error) -> PipelineError {
         // Our own provisioning dependency, not Apple's service — see
         // `LOGIN_ANISETTE`.
         E::ErrorGettingAnisette(_) => PipelineError::AnisetteUnavailable,
+        // Apple's HTML error page where a plist was promised: its own code so
+        // it can alert apart from codes we do not know (see `AppleUnavailable`).
+        E::PlistError(_) => PipelineError::AppleUnavailable,
         // Transport or a response we could not parse — nothing about the
         // user's input. The variant and its payload are in the log line above;
         // the user gets a sentence they can act on instead.
         E::Parse
         | E::AuthSrp
         | E::HappyBirthdayError
-        | E::PlistError(_)
         | E::ReqwestError(_)
         | E::SerdeError(_) => PipelineError::Apple(LOGIN_UPSTREAM.to_string()),
     }
@@ -1316,9 +1327,14 @@ mod tests {
         let html: E = plist::from_bytes::<plist::Dictionary>(b"<html>Bad Gateway</html>")
             .unwrap_err()
             .into();
+        // Its own code, so a client can alert on Apple's error page alone; the
+        // same sentence, because the user's way past it is the same: retry.
+        let mapped = login_error(&html);
+        assert_eq!(mapped.code(), "apple_unavailable");
+        assert_eq!(mapped.to_string(), LOGIN_UPSTREAM);
         // Reads like a rejected password; is not one. Every `AuthSrp` site in
         // icloud_auth is `if !res.status().is_success()` against a GSA endpoint.
-        for e in [html, E::AuthSrp, E::Parse, E::HappyBirthdayError] {
+        for e in [E::AuthSrp, E::Parse, E::HappyBirthdayError] {
             let mapped = login_error(&e);
             assert_ne!(mapped.code(), "bad_credentials", "{e:?} must not blame the password");
             assert_eq!(mapped.code(), "apple_error");
@@ -1711,6 +1727,7 @@ mod tests {
         assert_eq!(PipelineError::NoBottles.code(), "no_bottles");
         assert_eq!(PipelineError::SmsRefused("x".into()).code(), "sms_refused");
         assert_eq!(PipelineError::AnisetteUnavailable.code(), "anisette_unavailable");
+        assert_eq!(PipelineError::AppleUnavailable.code(), "apple_unavailable");
         assert_eq!(PipelineError::Apple("x".into()).code(), "apple_error");
         // A local input timeout is not Apple's fault.
         assert_eq!(PipelineError::Aborted.code(), "session_expired");

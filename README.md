@@ -166,17 +166,21 @@ Each `beacon` returns the same key material as the plist output, base64-encoded
 rejected it; at sign-in only Apple's -22406 and -20101 mean that, and any
 other sign-in code is `apple_error`), `bad_2fa_code`, `unknown_phone`, `signin_refused`, `account_locked`, `signin_device_refused`, `bad_passcode`, `trust_circle_signature`, `device_no_shares`, `bad_device_index`,
 `no_bottles`, `wrong_step`, `session_not_found`, `session_expired`,
-`sms_refused`, `anisette_unavailable`, `extractor_panic`, `apple_error`.
+`sms_refused`, `anisette_unavailable`, `apple_unavailable`, `extractor_panic`, `apple_error`.
 
 A sign-in that fails *without* Apple ever judging the credentials — a non-2xx
-from a GSA endpoint, an HTML error page where a plist was promised, or a
+from a GSA endpoint or a
 sign-in error code this tool does not know (`detail` carries Apple's text and
 the code) — is
-`apple_error` (HTTP 502), **not** `bad_credentials`. Three failures that used to
+`apple_error` (HTTP 502), **not** `bad_credentials`. Four failures that used to
 share `apple_error` have their own code, also HTTP 502, because each needs
-different handling: `sms_refused` is Apple declining to text the 2FA code
-(Apple answers the send with its own HTTP 423, or with its error -28248: a send
-limit that only waiting lifts), `anisette_unavailable` is the anisette provisioning host failing,
+different handling: `apple_unavailable` is Apple's sign-in service answering
+with an HTML error page where a plist was promised (its "503 Service
+Temporarily Unavailable", about one sign-in start in three from 2026-12-18 to
+2026-12-21; a retry usually gets through), `sms_refused` is Apple declining to
+text the 2FA code (Apple answers the send with its own HTTP 423, or with its
+error -28248: a send limit that only waiting lifts), `anisette_unavailable` is
+the anisette provisioning host failing,
 whether at first contact or mid-login, and `extractor_panic` is a bug in this
 tool. Clients
 must not treat every `POST /sessions` failure as a wrong password: the whole
