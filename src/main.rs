@@ -158,7 +158,12 @@ impl Interact for CliInteract {
             eprintln!("Phone {} was not texted: {} The code already texted still works.",
                       refused.id, refused.reason);
         } else if prompt.refused > 0 {
-            eprintln!("Apple says that code is wrong. Type the code from the same text again.");
+            let from = if prompt.texted.is_some() { "text" } else { "popup" };
+            eprintln!("Apple says that code is wrong. Type the code from the same {from} again.");
+        }
+        if prompt.texted.is_none() {
+            eprintln!("Apple would not text a code. Tap Allow on the sign-in popup on your iPhone, \
+                       iPad or Mac and type the code it shows.");
         }
         let others: Vec<_> = other_phones(&prompt).collect();
         for phone in &others {

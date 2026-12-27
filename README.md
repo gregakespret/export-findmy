@@ -86,9 +86,9 @@ logged.
 
 | Method & path | Body | Response |
 |---|---|---|
-| `POST /sessions` | `{"apple_id","password"}` | `201 {"session_id","state":"awaiting_2fa","sent_to","other_phones"}` (`sent_to`: Apple's masked number of the phone the code was texted to, e.g. `"+1 (•••) •••-••12"`, or `null`; `other_phones`: the account's other trusted phones, `[{"id","number"}]` with masked numbers, see below) — or `"awaiting_passcode"` + `devices` if Apple already trusts the session and skips 2FA |
-| `POST /sessions/{id}/2fa` | `{"code"}` | `200 {"state":"awaiting_passcode","devices":[{"serial","name","model"},…]}` — or `401 {"error":"bad_2fa_code","retryable":true,"state":"awaiting_2fa","sent_to","other_phones",…}` when Apple refused the code and will take another for the same text (see below) |
-| `POST /sessions/{id}/sms` | `{"phone_id"}` | `200 {"state":"awaiting_2fa","sent_to","other_phones"}`: the code was texted to that phone (one of `other_phones`) instead, so post its code to `/2fa` (see below) |
+| `POST /sessions` | `{"apple_id","password"}` | `201 {"session_id","state":"awaiting_2fa","sent_to","code_via","other_phones"}` (`code_via`: `"sms"`, or `"trusted_device"` when Apple would not text the code, see below; `sent_to`: Apple's masked number of the phone the code was texted to, e.g. `"+1 (•••) •••-••12"`, or `null`; `other_phones`: the account's other trusted phones, `[{"id","number"}]` with masked numbers, see below) — or `"awaiting_passcode"` + `devices` if Apple already trusts the session and skips 2FA |
+| `POST /sessions/{id}/2fa` | `{"code"}` | `200 {"state":"awaiting_passcode","devices":[{"serial","name","model"},…]}` — or `401 {"error":"bad_2fa_code","retryable":true,"state":"awaiting_2fa","sent_to","code_via","other_phones",…}` when Apple refused the code and will take another for the same text (see below) |
+| `POST /sessions/{id}/sms` | `{"phone_id"}` | `200 {"state":"awaiting_2fa","sent_to","code_via","other_phones"}`: the code was texted to that phone (one of `other_phones`) instead, so post its code to `/2fa` (see below) |
 | `POST /sessions/{id}/escrow` | `{"device_index","passcode"}` | `200 {"state":"done","beacons":[…]}` |
 | `GET /healthz` | — | `200 {"status":"ok"}` |
 
@@ -199,13 +199,20 @@ refusal, or a refusal Apple marks as final, comes back as `bad_credentials` and
 retires the session. All of one text's codes share the 600s wait the first ask
 opened.
 
+When Apple will not text the account's number (HTTP 423, or error -28248), the
+login waits for the code in the sign-in popup on the account's Apple devices
+instead: `code_via` is `"trusted_device"`, `sent_to` is `null` and `other_phones`
+is empty. That is a different code from a texted one and the only one accepted,
+so tell the user which to type. Every body with `"state": "awaiting_2fa"` carries
+`code_via`. An account without trusted devices still gets `sms_refused`.
+
 The code goes to Apple's own default trusted phone, the one the account holder
 picked; without one, to phone id 1, the account's oldest number. When that is not
 the user's phone, `POST /sessions/{id}/sms` with one of `other_phones` texts that
 phone instead. It is a new text, with its own three codes and 600s, and its code
 is the one to post. A `phone_id` not in
 `other_phones` is `unknown_phone` (HTTP 400) and leaves the session as it was;
-its body carries `retryable`, `state`, `sent_to` and `other_phones` like
+its body carries `retryable`, `state`, `sent_to`, `code_via` and `other_phones` like
 `bad_2fa_code`. A switch posted while a code is with Apple sends nothing: if
 Apple refuses that code, `/sms` answers with the same `bad_2fa_code` body as
 `/2fa`, and if the code got through, `wrong_step` (409) with the session kept.

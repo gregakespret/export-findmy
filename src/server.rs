@@ -113,6 +113,9 @@ pub enum Step {
         /// Apple's masked number of the phone the code was texted to, passed
         /// on so the client can say which phone to check.
         sent_to: Option<String>,
+        /// Where the code is: `sent_to` alone cannot say, being `None` for a
+        /// text to an unread number too.
+        code_via: CodeVia,
         /// Which ask this is, counting from 1. A refused code returns to this
         /// same state; see `AwaitingEscrow::ask` for why the count is needed.
         ask: u32,
@@ -138,6 +141,17 @@ pub enum Step {
     Running,
     Done { beacons: Vec<BeaconExport> },
     Failed { error: &'static str, detail: String },
+}
+
+/// Which of Apple's two codes the login is waiting for. They differ, and only
+/// the one named here is accepted, so the client must say which to type.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CodeVia {
+    Sms,
+    /// The sign-in popup on the account's Apple devices, when Apple would not
+    /// text the code.
+    TrustedDevice,
 }
 
 /// Why the pipeline came back to ask for another device, or for the code again.
@@ -295,6 +309,7 @@ impl Interact for ServerInteract {
             *asks += 1;
             *asks
         };
+        let code_via = if prompt.texted.is_some() { CodeVia::Sms } else { CodeVia::TrustedDevice };
         let retry = if let Some(refused) = prompt.switch_refused {
             // Nothing new was texted, so the code to type is still the first
             // text's; say so, or the user waits for a text that is not coming.
@@ -307,13 +322,18 @@ impl Interact for ServerInteract {
         } else {
             (prompt.refused > 0).then(|| RetryNotice {
                 error: BAD_2FA_CODE,
-                detail: "Apple says that verification code is wrong. Enter the code from the \
-                         same text message again."
-                    .into(),
+                detail: match code_via {
+                    CodeVia::Sms => "Apple says that verification code is wrong. Enter the code \
+                                     from the same text message again.",
+                    CodeVia::TrustedDevice => "Apple says that verification code is wrong. Enter \
+                                               the code from the popup on your Apple device again.",
+                }
+                .into(),
             })
         };
         let _ = self.step_tx.send(Step::AwaitingTfa {
             sent_to: prompt.sent_to().map(str::to_string),
+            code_via,
             ask,
             retry,
             other_phones: other_phones(&prompt)
@@ -580,11 +600,11 @@ async fn create_session(State(st): State<AppState>, Json(body): Json<StartBody>)
 /// `(keep_session, status, body)`. Pure, so the contract is unit-tested.
 fn start_outcome(id: Uuid, outcome: Option<Step>) -> (bool, StatusCode, serde_json::Value) {
     match outcome {
-        Some(Step::AwaitingTfa { sent_to, other_phones, .. }) => (
+        Some(Step::AwaitingTfa { sent_to, code_via, other_phones, .. }) => (
             true,
             StatusCode::CREATED,
             json!({"session_id": id, "state": "awaiting_2fa", "sent_to": sent_to,
-                   "other_phones": other_phones}),
+                   "code_via": code_via, "other_phones": other_phones}),
         ),
         Some(Step::AwaitingEscrow { devices, .. }) => (
             true,
@@ -649,10 +669,10 @@ async fn submit_2fa(
         // user sign in again, which texts a new code and strands the one they
         // have.
         Some(Step::AwaitingTfa {
-            sent_to, other_phones, retry: Some(RetryNotice { error, detail }), ..
+            sent_to, code_via, other_phones, retry: Some(RetryNotice { error, detail }), ..
         }) => {
             slog!(id, "POST /2fa -> {error}, retryable: session stays at awaiting_2fa");
-            tfa_kept(error, detail, sent_to, other_phones)
+            tfa_kept(error, detail, sent_to, code_via, other_phones)
         }
         // A later ask with no retry is a code for a new text, not a retype of
         // this one. The API has no answer for that, so the attempt still ends,
@@ -711,15 +731,15 @@ async fn submit_sms(
     let (current, awaiting) = {
         let step = session.step_rx.borrow();
         let awaiting = match &*step {
-            Step::AwaitingTfa { ask, sent_to, other_phones, .. } => {
-                Some((*ask, sent_to.clone(), other_phones.clone()))
+            Step::AwaitingTfa { ask, sent_to, code_via, other_phones, .. } => {
+                Some((*ask, sent_to.clone(), *code_via, other_phones.clone()))
             }
             _ => None,
         };
         (step_name(&step), awaiting)
     };
     slog!(id, "POST /sms: phone id {}, session at {}", body.phone_id, current);
-    let Some((posted_against, sent_to, other_phones)) = awaiting else {
+    let Some((posted_against, sent_to, code_via, other_phones)) = awaiting else {
         slog!(id, "POST /sms rejected: session is at {}, not awaiting_2fa", current);
         return wrong_step();
     };
@@ -731,6 +751,7 @@ async fn submit_sms(
             "unknown_phone",
             "That phone is not one of this Apple ID's other trusted phones.".into(),
             sent_to,
+            code_via,
             other_phones,
         );
     }
@@ -748,16 +769,17 @@ async fn submit_sms(
         // stale (`bad_2fa_code`). Nothing was texted, so the new text's 200
         // would send the user to wait for a text that never comes.
         Some(Step::AwaitingTfa {
-            sent_to, other_phones, retry: Some(RetryNotice { error, detail }), ..
+            sent_to, code_via, other_phones, retry: Some(RetryNotice { error, detail }), ..
         }) => {
             slog!(id, "POST /sms -> {error}: nothing texted, session stays on the text before");
-            tfa_kept(error, detail, sent_to, other_phones)
+            tfa_kept(error, detail, sent_to, code_via, other_phones)
         }
-        Some(Step::AwaitingTfa { sent_to, other_phones, .. }) => {
+        Some(Step::AwaitingTfa { sent_to, code_via, other_phones, .. }) => {
             slog!(id, "POST /sms -> awaiting_2fa for the new text");
             (
                 StatusCode::OK,
-                Json(json!({"state": "awaiting_2fa", "sent_to": sent_to, "other_phones": other_phones})),
+                Json(json!({"state": "awaiting_2fa", "sent_to": sent_to, "code_via": code_via,
+                            "other_phones": other_phones})),
             )
                 .into_response()
         }
@@ -919,6 +941,7 @@ fn tfa_kept(
     error: &str,
     detail: String,
     sent_to: Option<String>,
+    code_via: CodeVia,
     other_phones: Vec<OtherPhone>,
 ) -> Response {
     let body = json!({
@@ -927,6 +950,7 @@ fn tfa_kept(
         "state": "awaiting_2fa",
         "retryable": true,
         "sent_to": sent_to,
+        "code_via": code_via,
         "other_phones": other_phones,
     });
     (status_for(error), Json(body)).into_response()
@@ -1204,7 +1228,7 @@ mod tests {
     };
 
     fn awaiting_tfa(sent_to: Option<String>) -> Step {
-        Step::AwaitingTfa { sent_to, ask: 1, retry: None, other_phones: vec![] }
+        Step::AwaitingTfa { sent_to, code_via: CodeVia::Sms, ask: 1, retry: None, other_phones: vec![] }
     }
 
     fn code(c: &str) -> Option<TfaAnswer> {
@@ -1476,6 +1500,8 @@ mod tests {
         // Phone unknown: `null`, so the client falls back to generic wording.
         let (_, _, body) = start_outcome(id, Some(awaiting_tfa(None)));
         assert!(body["sent_to"].is_null());
+        // Still a text, which `null` alone does not say.
+        assert_eq!(body["code_via"], "sms");
 
         // 2FA skipped: device list returned directly so the client skips /2fa.
         let devices = vec![test_device("GYK3003QMY")];
@@ -1659,6 +1685,38 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_code_on_the_users_device_is_named_as_such_until_it_is_accepted() {
+        // Apple would not text this number, so the login waits on the code in
+        // the popup. A client not told so shows its SMS screen, which tells the
+        // user to ignore the one popup that has a working code. The retype has
+        // to say it again: its screen is rendered from this reply alone.
+        let st = state_with(Arc::new(|id, _opts: ExportOpts| {
+            spawn_session_with(id, |io| async move {
+                let first = TfaPrompt { texts: 0, ..FIRST_ASK };
+                assert_eq!(io.get_2fa_code(first), code("111111"));
+                assert_eq!(io.get_2fa_code(TfaPrompt { refused: 1, ..first }), code("222222"));
+                let _ = io.choose_bottle(&[test_device("GYK3003QMY")])?;
+                let _ = io.get_passcode()?;
+                Ok(vec![sample_beacon()])
+            })
+        }));
+
+        let (_s, b) = req(&st, "POST", "/sessions", r#"{"apple_id":"me","password":"pw"}"#).await;
+        assert_eq!(b["code_via"], "trusted_device", "{b}");
+        assert!(b["sent_to"].is_null());
+        let id = b["session_id"].as_str().unwrap().to_string();
+
+        let (s1, b1) = req(&st, "POST", &format!("/sessions/{id}/2fa"), r#"{"code":"111111"}"#).await;
+        assert_eq!(s1, StatusCode::UNAUTHORIZED);
+        assert_eq!(b1["error"], BAD_2FA_CODE);
+        assert_eq!(b1["code_via"], "trusted_device");
+        assert!(!b1["detail"].as_str().unwrap().contains("text message"), "{b1}");
+
+        let (s2, b2) = req(&st, "POST", &format!("/sessions/{id}/2fa"), r#"{"code":"222222"}"#).await;
+        assert_eq!(s2, StatusCode::OK, "the retyped code never reached the login: {b2}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_refused_code_keeps_the_session_and_takes_the_code_again() {
         // A wrong code used to retire the session, so the user had to sign in
         // again, which texts a new code and makes the one they have stop
@@ -1686,6 +1744,7 @@ mod tests {
         assert_eq!(b1["state"], "awaiting_2fa");
         // Still the phone the one text went to: nothing new was sent.
         assert_eq!(b1["sent_to"], "+1 (•••) •••-••12");
+        assert_eq!(b1["code_via"], "sms");
         // The retype screen can still offer the other phone.
         assert_eq!(b1["other_phones"], json!([{"id": 2, "number": "+386 •• ••• ••34"}]));
         assert!(!st.sessions.lock().await.is_empty(), "a refused code retired the session");

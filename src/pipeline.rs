@@ -476,12 +476,12 @@ fn login_error(e: &icloud_auth::Error) -> PipelineError {
         // `AuthSrpWithMessage` with its code, like -38607 above, so a refusal
         // that is not about the code no longer reads as a wrong one; only the
         // reasonless 5xx still can. The trusted-device path (`verify_2fa`,
-        // through `check_error`) is not reached from `login`, which texts a
-        // code instead.
+        // through `check_error`), reached when Apple will not text the number,
+        // keeps the code of any reason that is not a wrong code.
         //
         // `IncorrectCode` is the retypable kind of wrong code, which `login`
         // answers by asking for the code again; it reaches here only from a
-        // direct `verify_sms_2fa` call, and means the same thing.
+        // direct `verify_sms_2fa` or `verify_2fa` call, and means the same thing.
         E::AuthSrpWithMessage(-22406 | -20101, _) | E::Bad2faCode | E::IncorrectCode => {
             PipelineError::BadCredentials(format!("Apple sign-in failed: {e}"))
         }
@@ -515,6 +515,9 @@ fn login_error(e: &icloud_auth::Error) -> PipelineError {
         // when the response carried one (a send limit, a blocked number), else
         // a fixed line naming the step; both beat `LOGIN_UPSTREAM`'s "wait a
         // minute", which sent users into a retry loop Apple kept refusing.
+        //
+        // For an account with trusted devices the login asks for the popup's
+        // code on the same two answers, so they reach this arm only without any.
         //
         // Two answers are `sms_refused`: a 423, the status that means "locked",
         // not "broken", and Apple's -28248, which names the phone number as the
@@ -554,7 +557,9 @@ fn login_error(e: &icloud_auth::Error) -> PipelineError {
 /// carries the account's trusted phones, the one the code was texted to and why
 /// (`sent_to()` is its masked number, e.g. "+1 (•••) •••-••12", `None` when
 /// rustpush could not tell), and `refused`, how many codes Apple has refused for
-/// that text; above 0 the ask is a retype of the same text. The answer is the
+/// that text; above 0 the ask is a retype of the same text. With `texted` `None`,
+/// Apple would not text the number and the code is the one in the popup on the
+/// account's Apple devices. The answer is the
 /// code, or `TfaAnswer::TextPhone` with one of `other_phones` to text that phone
 /// instead and be asked again. `None` (no answer arrived) fails the login
 /// without sending Apple anything.
