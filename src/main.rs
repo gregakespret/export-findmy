@@ -1,3 +1,4 @@
+mod anisette;
 mod logging;
 mod pipeline;
 mod server;
@@ -7,13 +8,16 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
-use icloud_auth::CodeSentTo;
 use keystore::{init_keystore, software::{NoEncryptor, SoftwareKeystore}};
 use plist::Dictionary;
 
 use rustpush::{ActivationInfo, DebugMeta, OSConfig, PushError, RegisterMeta};
 
-use pipeline::{run_export, BeaconExport, DeviceInfo, ExportOpts, Interact, PipelineError};
+use anisette::AnisetteServer;
+use icloud_auth::TfaAnswer;
+use pipeline::{
+    other_phones, run_export, BeaconExport, DeviceInfo, ExportOpts, Interact, PipelineError,
+};
 
 // ── Fake OSConfig (presents as iPhone to avoid NAS validation) ───────
 
@@ -149,17 +153,48 @@ fn beacon_to_plist(b: &BeaconExport) -> plist::Value {
 struct CliInteract;
 
 impl Interact for CliInteract {
-    fn get_2fa_code(&self, sent_to: CodeSentTo) -> String {
-        match sent_to {
-            CodeSentTo::Sms(Some(phone)) => eprint!("2FA code (texted to {phone}): "),
-            CodeSentTo::Sms(None) => eprint!("2FA code: "),
-            CodeSentTo::TrustedDevice => eprint!(
-                "Apple would not text the code. Tap Allow on the sign-in popup on your iPhone, iPad or Mac and enter the code it shows: "
-            ),
+    fn get_2fa_code(&self, prompt: icloud_auth::TfaPrompt<'_>) -> Option<TfaAnswer> {
+        if let Some(refused) = prompt.switch_refused {
+            eprintln!("Phone {} was not texted: {} The code already texted still works.",
+                      refused.id, refused.reason);
+        } else if prompt.refused > 0 {
+            let from = if prompt.texted.is_some() { "text" } else { "popup" };
+            eprintln!("Apple says that code is wrong. Type the code from the same {from} again.");
         }
-        let mut input = String::new();
-        std::io::stdin().read_line(&mut input).unwrap();
-        input.trim().to_string()
+        if prompt.texted.is_none() {
+            eprintln!("Apple would not text a code. Tap Allow on the sign-in popup on your iPhone, \
+                       iPad or Mac and type the code it shows.");
+        }
+        let others: Vec<_> = other_phones(&prompt).collect();
+        for phone in &others {
+            eprintln!("Not your phone? Type \"text {}\" to text {} instead.",
+                      phone.id, phone.number_with_dial_code);
+        }
+        loop {
+            match prompt.sent_to() {
+                Some(phone) => eprint!("2FA code (texted to {phone}): "),
+                None => eprint!("2FA code: "),
+            }
+            let mut input = String::new();
+            std::io::stdin().read_line(&mut input).unwrap();
+            // Closed stdin or a bare Enter is no code. Posted as "", Apple refuses
+            // it as a retypable wrong code, so EOF would loop through every try,
+            // each one a step toward Apple locking the account.
+            let input = input.trim();
+            if input.is_empty() {
+                return None;
+            }
+            // Any case, space or not: "Text 2" or "text2" posted as a code would
+            // spend one of the text's tries, and a step toward Apple's lock.
+            let switch = input.get(..4).filter(|w| w.eq_ignore_ascii_case("text"));
+            let Some(id) = switch.map(|_| input[4..].trim()) else {
+                return Some(TfaAnswer::Code(input.to_string()));
+            };
+            match id.parse() {
+                Ok(id) if others.iter().any(|p| p.id == id) => return Some(TfaAnswer::TextPhone(id)),
+                _ => eprintln!("{id:?} is not one of the phones above."),
+            }
+        }
     }
 
     fn choose_bottle(&self, devices: &[DeviceInfo]) -> Result<usize, PipelineError> {
@@ -184,7 +219,6 @@ impl Interact for CliInteract {
         // the user would assume they had mistyped the passcode — the one thing
         // this error means they did not do.
         eprintln!("  {detail}");
-        eprintln!("  Pick a different device and try again.");
     }
 }
 
@@ -257,7 +291,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
 
     let mut apple_id = String::new();
-    let mut anisette_url = "https://ani.sidestore.io".to_string();
+    let mut anisette = AnisetteServer::V3("https://ani.sidestore.io".to_string());
     let mut output_dir = PathBuf::from(".");
     let mut debug = false;
     let mut serve = false;
@@ -276,8 +310,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--anisette-url" => {
                 i += 1;
                 match args.get(i) {
-                    Some(v) => anisette_url = v.clone(),
+                    Some(v) => anisette = AnisetteServer::V3(v.clone()),
                     None => return arg_err("--anisette-url"),
+                }
+            }
+            "--anisette-headers-url" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => anisette = AnisetteServer::Headers(v.clone()),
+                    None => return arg_err("--anisette-headers-url"),
                 }
             }
             "--output-dir" => {
@@ -309,6 +350,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("Options:");
                 eprintln!("  --apple-id <email>       Apple ID email");
                 eprintln!("  --anisette-url <url>     Anisette server URL (default: https://ani.sidestore.io)");
+                eprintln!("  --anisette-headers-url <url>");
+                eprintln!("                           Server returning a Mac's anisette headers as JSON on GET;");
+                eprintln!("                           replaces --anisette-url");
                 eprintln!("  --output-dir <dir>       Output directory for plist files (default: .)");
                 eprintln!("  --debug                  Print CloudKit record-type breakdown and per-record details");
                 eprintln!("  --serve                  Run the localhost REST API instead of the CLI export");
@@ -327,7 +371,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if serve {
-        return server::serve(port, anisette_url).await;
+        return server::serve(port, anisette).await;
     }
 
     if apple_id.is_empty() {
@@ -346,7 +390,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let beacons = logging::scope(
         "cli".to_string(),
         run_export(
-            ExportOpts { apple_id, password, anisette_url, debug, session_id: "cli".to_string() },
+            ExportOpts { apple_id, password, anisette, debug, session_id: "cli".to_string() },
             &CliInteract,
         ),
     )
