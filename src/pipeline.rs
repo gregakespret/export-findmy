@@ -623,6 +623,19 @@ pub struct ExportOpts {
     pub session_id: String,
 }
 
+/// What this process calls itself to `gsa.apple.com`: `akd` on macOS 26.5.
+/// Since 2026-12-28 Apple's edge resets the connection, before any reply, when
+/// an `akd` agent names an old CFNetwork: 1568.300.101 and below are refused,
+/// 3826.600.41 and above get an answer. Darwin is not checked. rustpush
+/// hard-codes 1494.0.7, which every sign-in then died on.
+const AKD_USER_AGENT: &str = "akd/1.0 CFNetwork/3860.600.21 Darwin/25.5.0";
+
+fn sign_in_config(config: &dyn OSConfig) -> omnisette::LoginClientInfo {
+    let mut info = config.get_gsa_config(&APSState::default(), false);
+    info.akd_user_agent = AKD_USER_AGENT.into();
+    info
+}
+
 /// Signs in as the Mac a headers server named. Apple accepted that Mac's
 /// anisette under every identity tried, but only the matching one is what a
 /// real Mac sends; the Android ADI it replaces is what Apple refuses (-80045).
@@ -688,7 +701,7 @@ pub async fn run_export(
     let anisette_config_path = PathBuf::from_str("anisette_state").unwrap();
     std::fs::create_dir_all(&anisette_config_path).ok();
 
-    let mut login_info = config.get_gsa_config(&APSState::default(), false);
+    let mut login_info = sign_in_config(config.as_ref());
 
     let anisette_client: ArcAnisetteClient<Provider> = Arc::new(Mutex::new(AnisetteClient::new(
         Provider::new(&opts.anisette, login_info.clone(), anisette_config_path),
@@ -1226,6 +1239,18 @@ mod tests {
         // The first text plus MAX_PHONE_SWITCHES - 1 switches: one more allowed.
         assert_eq!(other_phones(&after(MAX_PHONE_SWITCHES)).count(), 1);
         assert_eq!(other_phones(&after(MAX_PHONE_SWITCHES + 1)).count(), 0);
+    }
+
+    /// Apple resets every sign-in from an `akd` whose CFNetwork is 1568.300.101
+    /// or older (2026-12-28), so rustpush's own 1494.0.7 must not reach the
+    /// login, nor come back when the Mac's identity is claimed.
+    #[test]
+    fn sign_in_names_a_cfnetwork_apple_still_answers() {
+        let info = claim_anisette_machine(sign_in_config(&FakeIOSConfig::new()), "<Mac>");
+        let cfnetwork = info.akd_user_agent.split("CFNetwork/").nth(1).unwrap();
+        let major: u32 = cfnetwork.split('.').next().unwrap().parse().unwrap();
+        assert!(info.akd_user_agent.starts_with("akd/1.0 "), "{}", info.akd_user_agent);
+        assert!(major >= 3826, "{}", info.akd_user_agent);
     }
 
     /// Only the sign-in identity changes: the service requests that follow keep
