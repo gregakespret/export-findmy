@@ -82,8 +82,8 @@ const CHECKPOINTS: &[Checkpoint] = &[
     },
     // Vouching only signs; nothing is verified between here and the share fetch.
     Checkpoint { prefix: "Self vouching as ", verifies: None },
-    // `fetch_shares_for`: printed once per share, immediately before that
-    // share's signature is checked against the peer that sent it.
+    // `fetch_shares_for`: printed once per zone, before the signature of each of
+    // that zone's shares is checked against the peer that sent it.
     Checkpoint {
         prefix: "Entering on key ",
         verifies: Some("a TLK share's signature, from the peer that sent it"),
